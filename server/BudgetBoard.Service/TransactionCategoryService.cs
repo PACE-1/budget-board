@@ -232,6 +232,28 @@ public class TransactionCategoryService(
             StringComparer.OrdinalIgnoreCase
         );
 
+        // A goal's category is a custom category under the built-in "Goals" parent. Clearing both
+        // fields would erase the goal's progress, so the category moves up to be the transaction's
+        // category, as the category itself moves to the top level below.
+        var goalCategoryValues = userData
+            .Goals.Where(g => g.CategoryID.HasValue)
+            .Select(g => userData.TransactionCategories.FirstOrDefault(c => c.ID == g.CategoryID)?.Value)
+            .OfType<string>()
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var transaction in transactions)
+        {
+            if (
+                transaction.Category != null
+                && builtInCategoryValues.Contains(transaction.Category)
+                && transaction.Subcategory != null
+                && goalCategoryValues.Contains(transaction.Subcategory)
+            )
+            {
+                transaction.Category = transaction.Subcategory;
+                transaction.Subcategory = null;
+            }
+        }
+
         foreach (var category in builtInCategoryValues)
         {
             UpdateTransactionsUsingCategory(category, null, transactions, true);
@@ -254,6 +276,19 @@ public class TransactionCategoryService(
         var transactionCategory = GetTransactionCategoryById(userData, guid);
         var allTransactionCategories = TransactionCategoriesHelpers.GetAllTransactionCategories(
             userData
+        );
+
+        ThrowIfLinkedToGoal(
+            userData,
+            userData
+                .TransactionCategories.Where(c =>
+                    c.ID == transactionCategory.ID
+                    || c.Parent.Equals(
+                        transactionCategory.Value,
+                        StringComparison.OrdinalIgnoreCase
+                    )
+                )
+                .Select(c => c.ID)
         );
 
         RemoveChildrenUsingCategory(transactionCategory.Value);
@@ -318,6 +353,115 @@ public class TransactionCategoryService(
         }
     }
 
+    /// <inheritdoc />
+    public async Task DeleteTransactionCategoryIntoParentAsync(Guid userGuid, Guid guid)
+    {
+        var userData = await GetCurrentUserAsync(userGuid);
+        var transactionCategory = GetTransactionCategoryById(userData, guid);
+
+        ThrowIfLinkedToGoal(userData, [transactionCategory.ID]);
+
+        var value = transactionCategory.Value;
+        var parent = string.IsNullOrEmpty(transactionCategory.Parent)
+            ? null
+            : transactionCategory.Parent;
+
+        // Subcategories of the deleted category move up to its parent (or to the top level), and
+        // their transactions keep them.
+        var childValues = userData
+            .TransactionCategories.Where(c =>
+                c.Parent.Equals(value, StringComparison.OrdinalIgnoreCase)
+            )
+            .Select(c => c.Value)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var child in userData.TransactionCategories.Where(c => childValues.Contains(c.Value)))
+        {
+            child.Parent = parent ?? string.Empty;
+        }
+        foreach (var transaction in userData.Accounts.SelectMany(a => a.Transactions))
+        {
+            if (
+                (transaction.Category ?? string.Empty).Equals(
+                    value,
+                    StringComparison.OrdinalIgnoreCase
+                )
+                && transaction.Subcategory != null
+                && childValues.Contains(transaction.Subcategory)
+            )
+            {
+                if (parent == null)
+                {
+                    transaction.Category = transaction.Subcategory;
+                    transaction.Subcategory = null;
+                }
+                else
+                {
+                    transaction.Category = parent;
+                }
+            }
+        }
+
+        // Unlike UpdateTransactionsUsingCategory, this keeps the parent when the subcategory
+        // matches, so the transaction stays in the parent category instead of becoming
+        // uncategorized.
+        foreach (var transaction in userData.Accounts.SelectMany(a => a.Transactions))
+        {
+            if (
+                (transaction.Category ?? string.Empty).Equals(
+                    value,
+                    StringComparison.OrdinalIgnoreCase
+                )
+                || (transaction.Subcategory ?? string.Empty).Equals(
+                    value,
+                    StringComparison.OrdinalIgnoreCase
+                )
+            )
+            {
+                transaction.Category = parent;
+                transaction.Subcategory = null;
+            }
+        }
+
+        foreach (
+            var budget in userData
+                .Budgets.Where(b => b.Category.Equals(value, StringComparison.OrdinalIgnoreCase))
+                .ToList()
+        )
+        {
+            userData.Budgets.Remove(budget);
+        }
+
+        UpdateRuleActionsUsingCategory(
+            value,
+            parent,
+            userData.AutomaticRules.SelectMany(r => r.Actions)
+        );
+        RemoveIconsUsingCategory(value, userData.TransactionCategoryIcons);
+
+        userData.TransactionCategories.Remove(transactionCategory);
+        await userDataContext.SaveChangesAsync();
+    }
+
+    private void ThrowIfLinkedToGoal(ApplicationUser userData, IEnumerable<Guid> categoryIds)
+    {
+        var ids = categoryIds.ToHashSet();
+
+        // Ignore goals that are already being deleted in this unit of work.
+        if (
+            userData.Goals.Any(g =>
+                g.CategoryID.HasValue
+                && ids.Contains(g.CategoryID.Value)
+                && userDataContext.Entry(g).State != EntityState.Deleted
+            )
+        )
+        {
+            logger.LogError("{LogMessage}", logLocalizer["TransactionCategoryLinkedToGoalLog"]);
+            throw new BudgetBoardServiceException(
+                responseLocalizer["TransactionCategoryLinkedToGoalError"]
+            );
+        }
+    }
+
     private async Task<ApplicationUser> GetCurrentUserAsync(Guid id)
     {
         return await UserDataServiceHelper.GetCurrentUserAsync(
@@ -336,6 +480,7 @@ public class TransactionCategoryService(
                     .Include(u => u.AutomaticRules)
                     .ThenInclude(r => r.Actions)
                     .Include(u => u.UserSettings)
+                    .Include(u => u.Goals)
         );
     }
 
